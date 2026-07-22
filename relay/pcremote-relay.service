@@ -1,0 +1,15 @@
+[Unit]
+Description=PCRemote relay (forwards phone commands to the PC's last-known LAN IP)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=antonio
+WorkingDirectory=/home/antonio/pcremote-relay
+ExecStart=/home/antonio/pcremote-relay/.venv/bin/python /home/antonio/pcremote-relay/relay.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

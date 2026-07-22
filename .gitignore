@@ -1,0 +1,20 @@
+# Secrets
+server/.token
+relay/.pc_token
+relay/.phone_token
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Android / Gradle
+android-app/local.properties
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/.idea/
+android-app/*.iml
+android-app/captures/
+android-app/.cxx/
+android-app/.externalNativeBuild/
