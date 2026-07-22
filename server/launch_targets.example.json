@@ -1,0 +1,12 @@
+{
+  "spotify": "C:\\Users\\<you>\\AppData\\Roaming\\Spotify\\Spotify.exe",
+  "steam": "C:\\Program Files (x86)\\Steam\\steam.exe",
+  "chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "vlc": "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe",
+  "discord": {
+    "path": "C:\\Users\\<you>\\AppData\\Local\\Discord\\Update.exe",
+    "args": ["--processStart", "Discord.exe"]
+  },
+  "downloads": "C:\\Users\\<you>\\Downloads",
+  "desktop": "C:\\Users\\<you>\\Desktop"
+}

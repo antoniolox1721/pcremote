@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.ExpandLess
@@ -41,14 +42,18 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.SpaceBar
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Window
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -62,12 +67,14 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,6 +85,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,19 +121,33 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
     var browserExpanded by remember { mutableStateOf(false) }
     var systemExpanded by remember { mutableStateOf(false) }
     var entertainmentExpanded by remember { mutableStateOf(false) }
+    var touchpadExpanded by remember { mutableStateOf(false) }
+    var clipboardExpanded by remember { mutableStateOf(false) }
+    var windowsExpanded by remember { mutableStateOf(false) }
+    var launchExpanded by remember { mutableStateOf(false) }
+    var typeTextExpanded by remember { mutableStateOf(false) }
 
     var sendState by remember { mutableStateOf(SendState.IDLE) }
     var statusMessage by remember { mutableStateOf("Ready") }
     var isPlaying by remember { mutableStateOf(false) }
+    var volumeLevel by remember { mutableFloatStateOf(50f) }
 
     LaunchedEffect(Unit) {
         val saved = settingsStore.current()
         host = saved.host
         port = saved.port
         token = saved.token
+        remoteClient.getJson(RemoteSettings(host, port, token), "/volume").onSuccess { json ->
+            volumeLevel = json.optInt("level", 50).toFloat()
+        }
     }
 
     fun currentSettings() = RemoteSettings(host = host, port = port, token = token)
+
+    fun setStatus(message: String, isError: Boolean) {
+        sendState = if (isError) SendState.ERROR else SendState.OK
+        statusMessage = message
+    }
 
     fun send(command: String, label: String) {
         scope.launch {
@@ -132,14 +155,8 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
             statusMessage = "Sending $label…"
             val result = remoteClient.sendCommand(currentSettings(), command)
             result.fold(
-                onSuccess = {
-                    sendState = SendState.OK
-                    statusMessage = "$label sent"
-                },
-                onFailure = {
-                    sendState = SendState.ERROR
-                    statusMessage = it.message ?: "Failed to send $label"
-                },
+                onSuccess = { setStatus("$label sent", false) },
+                onFailure = { setStatus(it.message ?: "Failed to send $label", true) },
             )
         }
     }
@@ -182,6 +199,14 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
             )
 
             VolumeCard(
+                level = volumeLevel,
+                onLevelChange = { volumeLevel = it },
+                onLevelChangeFinished = {
+                    scope.launch {
+                        remoteClient.postJson(currentSettings(), "/volume", JSONObject().put("level", volumeLevel.roundToInt()))
+                            .fold(onSuccess = { setStatus("Volume set to ${volumeLevel.roundToInt()}", false) }, onFailure = { setStatus(it.message ?: "Failed", true) })
+                    }
+                },
                 onVolumeDown = { send("voldown", "Volume down") },
                 onMute = { send("mute", "Mute") },
                 onVolumeUp = { send("volup", "Volume up") },
@@ -253,6 +278,51 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
                         Tile(Icons.Filled.EmojiEmotions, "Emoji") { send("emojipicker", "Emoji picker") },
                     ),
                 )
+            }
+
+            ExpandableCard(
+                title = "Touchpad",
+                icon = Icons.Filled.TouchApp,
+                expanded = touchpadExpanded,
+                onToggle = { touchpadExpanded = !touchpadExpanded },
+            ) {
+                TouchpadSection(remoteClient, ::currentSettings, scope, ::setStatus)
+            }
+
+            ExpandableCard(
+                title = "Clipboard",
+                icon = Icons.Filled.ContentPaste,
+                expanded = clipboardExpanded,
+                onToggle = { clipboardExpanded = !clipboardExpanded },
+            ) {
+                ClipboardSection(remoteClient, ::currentSettings, scope, ::setStatus)
+            }
+
+            ExpandableCard(
+                title = "Open windows",
+                icon = Icons.Filled.Window,
+                expanded = windowsExpanded,
+                onToggle = { windowsExpanded = !windowsExpanded },
+            ) {
+                WindowsSection(remoteClient, ::currentSettings, scope, ::setStatus)
+            }
+
+            ExpandableCard(
+                title = "Launch apps / folders",
+                icon = Icons.Filled.RocketLaunch,
+                expanded = launchExpanded,
+                onToggle = { launchExpanded = !launchExpanded },
+            ) {
+                LaunchSection(remoteClient, ::currentSettings, scope, ::setStatus)
+            }
+
+            ExpandableCard(
+                title = "Type text",
+                icon = Icons.Filled.Keyboard,
+                expanded = typeTextExpanded,
+                onToggle = { typeTextExpanded = !typeTextExpanded },
+            ) {
+                TypeTextSection(remoteClient, ::currentSettings, scope, ::setStatus)
             }
 
             ExpandableCard(
@@ -379,6 +449,9 @@ private fun PlaybackHeroCard(
 
 @Composable
 private fun VolumeCard(
+    level: Float,
+    onLevelChange: (Float) -> Unit,
+    onLevelChangeFinished: () -> Unit,
     onVolumeDown: () -> Unit,
     onMute: () -> Unit,
     onVolumeUp: () -> Unit,
@@ -387,20 +460,33 @@ private fun VolumeCard(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 16.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            FilledTonalIconButton(onClick = onVolumeDown) {
-                Icon(Icons.AutoMirrored.Filled.VolumeDown, contentDescription = "Volume down")
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.AutoMirrored.Filled.VolumeDown, contentDescription = null, modifier = Modifier.size(20.dp))
+                Slider(
+                    value = level,
+                    onValueChange = onLevelChange,
+                    onValueChangeFinished = onLevelChangeFinished,
+                    valueRange = 0f..100f,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                )
+                Text("${level.roundToInt()}", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 4.dp))
             }
-            FilledTonalIconButton(onClick = onMute) {
-                Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = "Mute")
-            }
-            FilledTonalIconButton(onClick = onVolumeUp) {
-                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Volume up")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                FilledTonalIconButton(onClick = onVolumeDown) {
+                    Icon(Icons.AutoMirrored.Filled.VolumeDown, contentDescription = "Volume down")
+                }
+                FilledTonalIconButton(onClick = onMute) {
+                    Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = "Mute")
+                }
+                FilledTonalIconButton(onClick = onVolumeUp) {
+                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Volume up")
+                }
             }
         }
     }
@@ -455,10 +541,10 @@ private fun ExpandableCard(
     }
 }
 
-private class Tile(val icon: ImageVector?, val label: String, val onClick: () -> Unit)
+internal class Tile(val icon: ImageVector?, val label: String, val onClick: () -> Unit)
 
 @Composable
-private fun TileGrid(tiles: List<Tile>, columns: Int = 4) {
+internal fun TileGrid(tiles: List<Tile>, columns: Int = 4) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         tiles.chunked(columns).forEach { rowTiles ->
             Row(

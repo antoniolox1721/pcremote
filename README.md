@@ -1,9 +1,10 @@
 # PCRemote
 
 PCRemote is a remote control system for a Windows PC, operated from an Android
-device over the internet. It simulates keyboard input and system hotkeys on
-the PC (media transport, volume, browser navigation, window management, and
-system power state) in response to authenticated HTTP requests originating
+device over the internet. It simulates keyboard input, mouse input, and
+system actions on the PC — media transport, absolute volume, browser
+navigation, window switching, application launching, clipboard access, and
+system power state — in response to authenticated HTTP requests originating
 from a phone application. The system is composed of three independently
 deployed components: an agent running on the target PC, a relay service
 running on an always-on Raspberry Pi, and an Android client application.
@@ -61,13 +62,39 @@ possess the PC's token, and the PC does not possess the phone's token.
 
 ### `server/` — PC agent
 
-A Flask application intended to run on the Windows PC. It exposes one HTTP
-endpoint per supported command and executes the corresponding action using
-`pyautogui`, which synthesizes keyboard input at the operating system level.
-Because the input is synthesized rather than delivered to a specific
-application, each command affects whichever window or application currently
-holds input focus. This is consistent with how physical media keys behave on
-a normal keyboard.
+A Flask application intended to run on the Windows PC. Most endpoints execute
+a keystroke or hotkey using `pyautogui`, which synthesizes input at the
+operating system level; because the input is synthesized rather than
+delivered to a specific application, these commands affect whichever window
+currently holds input focus, consistent with how physical media keys behave
+on a normal keyboard. A smaller set of endpoints — volume, mouse, clipboard,
+window switching, and application launching — read or drive lower-level
+Windows state directly (`pycaw` for the audio endpoint volume, `pyperclip`
+for the clipboard, `pygetwindow`/`pywin32` for window enumeration and focus,
+`os.startfile`/`subprocess` for launching) rather than simulating a keypress,
+since no keyboard shortcut exists for "set volume to 42%" or "list open
+windows."
+
+Switching window focus specifically required more than the obvious call.
+`pygetwindow`'s `activate()` (a thin wrapper over Win32's
+`SetForegroundWindow`) is unreliable when invoked from a background-launched
+process such as this one: Windows' foreground-lock-timeout mechanism exists
+specifically to stop processes from stealing focus outside of direct user
+interaction, and this server always looks like such a process to that
+mechanism. The standard, documented way to legitimately bypass it —
+temporarily attaching this thread's input queue to both the current
+foreground thread and the target thread via `AttachThreadInput` before
+calling `SetForegroundWindow` — is implemented in `_force_foreground()` and
+was verified against a real window (confirmed via `GetForegroundWindow()`
+returning the correct title afterward, not merely by the call not raising).
+
+Typed text (`/type`) is injected via `SendInput` with the `KEYEVENTF_UNICODE`
+flag rather than `pyautogui.write()`, which only reliably covers characters
+present on a US keyboard layout. `KEYEVENTF_UNICODE` delivers the actual
+Unicode code point independent of the active layout, which matters
+concretely here since the intended user reads and writes Portuguese
+(`ç`, `ã`, `é`, etc.) as well as English; this was verified against an
+isolated Win32 text field, not merely assumed from the API documentation.
 
 A background thread separate from the request-handling thread periodically
 determines the machine's LAN IP address (by opening a UDP socket to a public
@@ -82,35 +109,43 @@ during development and is not a hypothetical concern.
 
 ### `relay/` — Raspberry Pi relay
 
-A second, structurally similar Flask application, deployed as a systemd
-service so that it restarts automatically on failure and starts
-automatically on boot. It holds two pieces of state: the PC's most recently
-reported IP address and the time at which it was reported. A registration is
-considered stale, and commands are rejected with an error rather than
-forwarded, if more than 120 seconds have elapsed since the last report — this
-is the primary signal exposed to the user that the PC agent is not currently
-running or not reachable.
+A second Flask application, deployed as a systemd service so that it
+restarts automatically on failure and starts automatically on boot. It holds
+two pieces of state: the PC's most recently reported IP address and the time
+at which it was reported. A registration is considered stale, and requests
+are rejected with an error rather than forwarded, if more than 120 seconds
+have elapsed since the last report — this is the primary signal exposed to
+the user that the PC agent is not currently running or not reachable.
 
-The relay is intentionally agnostic to the set of commands: it does not
-maintain its own list of valid commands and simply forwards any path segment
-it receives to the PC agent, which is the sole authority on what constitutes
-a valid command. Extending the command set therefore requires no change to
-the relay.
+The relay is a transparent reverse proxy with respect to everything except
+`/ping` and `/register`: it forwards the HTTP method, query string, and JSON
+body of any other request verbatim to the PC agent, and returns the PC
+agent's response verbatim. It maintains no list of valid commands or
+endpoints and requires no change to support a new one — that decision is
+entirely the PC agent's, which is the sole authority on what it accepts.
 
 ### `android-app/` — Android client
 
 A single-activity application built with Jetpack Compose and Material 3. It
 persists the relay's address, port, and the phone's bearer token in
-DataStore, and issues commands via OkHttp. No values are pre-populated at
-build time; the fields are stored only after the user enters them once and
-taps "Save settings" — this is a deliberate consequence of the source being
-published, discussed further under Security.
+DataStore, and issues commands via OkHttp, encoding request bodies with
+`org.json` (part of the Android SDK; no separate JSON dependency was added).
+No values are pre-populated at build time; the fields are stored only after
+the user enters them once and taps "Save settings" — this is a deliberate
+consequence of the source being published, discussed further under
+Security.
 
 The interface groups commands into an always-visible playback and volume
 section, and several collapsed-by-default sections (keyboard shortcuts,
-browser controls, system controls, entertainment, connection settings) that
-expand on tap. This was a revision of an earlier version that presented all
-controls uncollapsed, which was judged difficult to use.
+browser controls, system controls, entertainment, touchpad, clipboard, open
+windows, launch apps/folders, type text, connection settings) that expand on
+tap. This was a revision of an earlier version that presented all controls
+uncollapsed, which was judged difficult to use.
+
+The touchpad section sends relative pointer deltas as they are produced by
+Compose's drag-gesture callback, one HTTP request per callback invocation,
+rather than any lower-latency channel — this is a genuine usability
+trade-off, not an oversight; see Known limitations.
 
 ## Command reference
 
@@ -163,6 +198,26 @@ happens to have focus instead of a video player, this will type the letter
 this table, and is an inherent property of controlling a remote machine by
 synthesized keystrokes rather than through an application-specific API.
 
+The endpoints below take a JSON body and are not part of the fixed command
+table above; the relay forwards them exactly like any other request.
+
+| Endpoint | Method | Body | Effect |
+|---|---|---|---|
+| `/volume` | GET | — | `{"level": 0-100, "muted": bool}`, read from the audio endpoint volume |
+| `/volume` | POST | `{"level": 0-100}` | Set the system volume to an exact level |
+| `/mouse/move` | POST | `{"dx": int, "dy": int}` | Move the pointer by a relative offset |
+| `/mouse/click` | POST | `{"button": "left"\|"right"\|"middle", "double": bool}` | Click |
+| `/mouse/scroll` | POST | `{"amount": int}` | Scroll (positive = up) |
+| `/mouse/drag/start` | POST | — | Press and hold the left mouse button |
+| `/mouse/drag/end` | POST | — | Release it |
+| `/clipboard` | GET | — | `{"text": "..."}`, the PC's current clipboard text |
+| `/clipboard` | POST | `{"text": "..."}` | Set the PC's clipboard text |
+| `/windows` | GET | — | `{"windows": [{"title": "...", "hwnd": int}, ...]}`, all top-level windows with a non-empty title |
+| `/windows/focus` | POST | `{"hwnd": int}` or `{"title": "..."}` | Bring that window to the foreground |
+| `/launch` | GET | — | `{"targets": ["spotify", "steam", ...]}`, names configured in `launch_targets.json` |
+| `/launch/<name>` | POST | — | Launch that configured application or folder |
+| `/type` | POST | `{"text": "..."}` | Type the given text via Unicode `SendInput`; a literal `\n` presses Enter |
+
 ## Setup
 
 ### PC agent
@@ -198,6 +253,11 @@ By default the agent reports its address to a relay at `192.168.1.99:5758`.
 Override with the environment variables `PCREMOTE_RELAY_HOST` and
 `PCREMOTE_RELAY_PORT` if the relay is at a different address, and
 `PCREMOTE_TOKEN` to set the PC's token explicitly rather than generating one.
+
+To make application/folder launching (`/launch/<name>`) available, copy
+`server/launch_targets.example.json` to `server/launch_targets.json`
+(gitignored, since install paths are specific to this machine) and fill in
+real paths. Without this file, `/launch` simply reports no targets.
 
 ### Raspberry Pi relay
 
@@ -261,9 +321,16 @@ a fresh install and must be entered once by hand.
 
 The system has no mechanism for command-level authorization beyond
 possession of a valid token: any request bearing the phone token can invoke
-any command, including `sleep` and `lock`. This is considered acceptable
-because the threat model is a single trusted user operating their own
-hardware, not a multi-user or public-facing service.
+any command, including `sleep`, `lock`, arbitrary mouse and keyboard input
+via `/mouse/*` and `/type`, reading and overwriting the PC's clipboard, and
+launching any application listed in `launch_targets.json`. This set of
+capabilities amounts to full remote control of the desktop session, which is
+a materially larger consequence of token leakage than the original
+media-keys-only design. It remains an accepted risk under the same
+reasoning as before — the threat model is a single trusted user operating
+their own hardware, not a multi-user or public-facing service — but it is
+worth being explicit that "the phone token leaks" and "an attacker has your
+keyboard and mouse" are now the same event.
 
 The relay and PC agent both run Flask's built-in development server. This is
 explicitly documented upstream as unsuitable for production internet-facing
@@ -274,39 +341,44 @@ exposed to the public internet.
 
 ## Known limitations
 
-- Commands report success once the corresponding keystroke has been
-  synthesized, not once the target application has acted on it. There is no
-  feedback path from the PC's actual playback or window state back to the
-  phone; for example, the play/pause icon in the application toggles
-  optimistically on every tap and does not reflect the PC's true playback
-  state.
+- Commands report success once the corresponding action has been issued to
+  Windows, not once the target application has visibly acted on it. There is
+  no feedback path from the PC's actual playback state back to the phone;
+  the play/pause icon toggles optimistically on every tap and does not
+  reflect the PC's true playback state. Volume, clipboard, and the open
+  window list are the exceptions — those are read back from the PC on
+  demand (`GET /volume`, `GET /clipboard`, `GET /windows`) rather than
+  assumed.
 - `repeat` and `shuffle`, present in early design discussions for this
-  project, have no implementation, because no operating-system-level hotkey
-  exists for either in the applications this system is intended to control;
-  achieving them would require an application-specific integration (for
-  instance, the Spotify Web API) rather than synthesized keystrokes, and was
-  judged out of scope for the current design.
-- Volume commands are relative (step up, step down, mute) rather than
-  absolute, because Windows exposes no keyboard shortcut for setting volume
-  to a specific level; setting an exact level requires a Windows audio API
-  such as `pycaw`, which is not currently a dependency of this project.
+  project, still have no implementation, because no operating-system-level
+  hotkey exists for either in the applications this system is intended to
+  control; achieving them would require an application-specific integration
+  (for instance, the Spotify Web API) rather than synthesized keystrokes,
+  and remains out of scope for the current design.
+- The touchpad sends one HTTP request per drag-gesture callback rather than
+  batching or throttling movement, so pointer control is usable but
+  noticeably less smooth than a local trackpad, particularly over Tailscale
+  from outside the home network. Reducing this would mean either coalescing
+  moves over a fixed interval or moving to a persistent connection (e.g. a
+  WebSocket) instead of discrete HTTP requests per gesture callback; neither
+  is implemented.
+- `/windows/focus` and `/type` both depend on which window Windows considers
+  the foreground window at the moment of the call. Calling `/type`
+  immediately after `/windows/focus` without confirming the focus change
+  landed (the endpoint does not report *which* window ends up foreground,
+  only whether the underlying `SetForegroundWindow` call succeeded) can
+  result in text being typed into the wrong place; the application does not
+  currently protect against this ordering issue.
+- `os.startfile`, used for launch targets without explicit `args`, resolves
+  paths using the PC agent process's own working directory and environment,
+  not the interactively logged-in user's shell environment. Targets defined
+  with absolute paths (as in `launch_targets.example.json`) are unaffected.
 
 ## Planned future work
 
-The following were scoped out of the current implementation as substantial
-independent features, each requiring new server-side capability beyond
-keystroke synthesis:
-
-- Precise volume control via a slider, using `pycaw` to read and set the
-  system volume level directly rather than stepping it.
-- Pointer and touch input ("touchpad mode"): continuous relative pointer
-  motion, left/right/double click, drag, and scroll, streamed from a
-  dedicated touch surface in the application rather than issued as discrete
-  button presses.
-- Clipboard synchronization in both directions between the phone and the PC.
-- A window switcher that enumerates the PC's actual open windows and allows
-  selecting one directly, rather than blindly cycling with Alt+Tab.
-- Launching a configured set of applications or opening configured folders
-  on the PC from the phone.
 - User-defined macros: stored sequences of keystrokes or commands triggered
   by a single button.
+- An application-specific integration for `repeat`/`shuffle` (see Known
+  limitations), most plausibly via the Spotify Web API rather than generic
+  keystroke simulation.
+- Reducing touchpad input latency, per Known limitations above.

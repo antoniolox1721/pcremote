@@ -3,6 +3,9 @@ server/.token
 relay/.pc_token
 relay/.phone_token
 
+# Machine-specific config (real install paths for this PC)
+server/launch_targets.json
+
 # Python
 __pycache__/
 *.pyc

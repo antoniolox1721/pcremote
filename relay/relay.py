@@ -2,7 +2,9 @@
 PCRemote relay - runs on the Pi (stable Tailscale IP) so the phone never needs
 to know the Windows PC's address. The PC has no static IP or Tailscale client;
 instead it periodically reports its current LAN IP here, and this relay
-forwards playback commands to whatever IP the PC last registered.
+transparently forwards any request (method, query string, JSON body) to
+whatever IP the PC last registered. It has no knowledge of what commands or
+endpoints the PC actually supports - that is entirely the PC agent's concern.
 
 Run:  python relay.py
 Requires: pip install -r requirements.txt
@@ -62,8 +64,8 @@ def register():
     return jsonify(status="ok")
 
 
-@app.route("/<command>", methods=["POST"])
-def forward(command):
+@app.route("/<path:subpath>", methods=["GET", "POST"])
+def forward(subpath):
     if request.headers.get("X-Auth-Token") != PHONE_TOKEN:
         return jsonify(error="unauthorized"), 401
     with state_lock:
@@ -72,12 +74,19 @@ def forward(command):
     if not ip or (time.time() - last_seen) > STALE_AFTER:
         return jsonify(error="pc not reachable"), 503
     try:
-        resp = requests.post(
-            f"http://{ip}:5757/{command}",
-            headers={"X-Auth-Token": PC_TOKEN},
-            timeout=3,
+        resp = requests.request(
+            request.method,
+            f"http://{ip}:5757/{subpath}",
+            params=request.args,
+            data=request.get_data(),
+            headers={
+                "X-Auth-Token": PC_TOKEN,
+                "Content-Type": request.content_type or "application/json",
+            },
+            timeout=5,
         )
-        return (resp.content, resp.status_code, {"Content-Type": "application/json"})
+        content_type = resp.headers.get("Content-Type", "application/json")
+        return (resp.content, resp.status_code, {"Content-Type": content_type})
     except requests.RequestException as e:
         return jsonify(error=str(e)), 502
 
