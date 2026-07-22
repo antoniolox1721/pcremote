@@ -42,6 +42,17 @@ def load_token(path: str, env_name: str) -> str:
 PC_TOKEN = load_token(PC_TOKEN_FILE, "PCREMOTE_PC_TOKEN")
 PHONE_TOKEN = load_token(PHONE_TOKEN_FILE, "PCREMOTE_PHONE_TOKEN")
 
+# Tailscale assigns each device a stable IP for the life of its membership in
+# the tailnet (it does not rotate like DHCP); pinning the phone-facing
+# forwarding route to it means a leaked token alone isn't enough to issue
+# commands - the request also has to originate from the actual phone's
+# Tailscale identity. Comma-separated to allow more than one authorized
+# device. If the phone is ever removed and re-added to the tailnet (a new
+# node identity), update this and restart the service.
+ALLOWED_PHONE_IPS = {
+    ip.strip() for ip in os.environ.get("PCREMOTE_ALLOWED_PHONE_IPS", "100.94.111.14").split(",") if ip.strip()
+}
+
 state_lock = threading.Lock()
 state = {"ip": None, "last_seen": 0.0}
 
@@ -129,6 +140,9 @@ def forward(subpath):
     ip = request.remote_addr or "unknown"
     if _is_locked_out(ip):
         return jsonify(error="too many failed attempts, temporarily locked out"), 429
+    if ALLOWED_PHONE_IPS and ip not in ALLOWED_PHONE_IPS:
+        _log_security_event(f"REJECTED (not an allowed phone IP) ip={ip} path={request.path}")
+        return jsonify(error="unauthorized"), 401
     if not _check_token(PHONE_TOKEN):
         return jsonify(error="unauthorized"), 401
     with state_lock:

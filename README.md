@@ -336,11 +336,24 @@ auto-created firewall rules for the Python interpreter itself defaulted to
 allowing *both* Private and Public network profiles, which would have meant
 this port was reachable by anyone else on any public/untrusted Wi-Fi network
 this specific laptop ever joined; that default was tightened for the same
-reason. The relay's port (5758) is not similarly IP-restricted, since it
-legitimately needs to accept the PC agent's heartbeat from the LAN and the
-phone's commands from anywhere on the tailnet — Tailscale's own
-membership-gated overlay network is the access boundary there, not a
-firewall rule.
+reason.
+
+The relay's phone-facing route (everything except `/ping` and `/register`)
+is additionally restricted to a fixed set of source IPs — by default, just
+the phone's own Tailscale address — via `ALLOWED_PHONE_IPS`
+(`PCREMOTE_ALLOWED_PHONE_IPS` env var, comma-separated for more than one
+device). This means possession of a leaked phone token alone is not
+sufficient to issue commands; the request also has to originate from the
+phone's actual Tailscale node identity, which is a meaningfully higher bar
+than "anyone who is a member of the same tailnet," since simply being on the
+tailnet was previously enough. Tailscale node IPs are stable for the life of
+a device's membership (they are not reassigned like DHCP leases), so this is
+not expected to need routine maintenance — it only needs updating if the
+phone is removed and re-added to the tailnet as a new node, or a second
+authorized device is added. `/register` is deliberately exempt from this
+restriction, since the PC agent calls it from its LAN IP, not a Tailscale
+address, and that address is expected to change by design (see Motivation
+and design constraints).
 
 Neither token is ever committed to source control. Both are written to files
 excluded via `.gitignore` (`server/.token`, `relay/.pc_token`,
