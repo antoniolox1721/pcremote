@@ -47,6 +47,29 @@ class RemoteClient {
             }
         }
 
+    /** For binary responses (e.g. /screen), not JSON. */
+    suspend fun getBytes(settings: RemoteSettings, path: String): Result<ByteArray> =
+        withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(url(settings, path))
+                    .header("X-Auth-Token", settings.token)
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        Result.success(response.body?.bytes() ?: ByteArray(0))
+                    } else {
+                        val text = response.body?.string()?.takeIf { it.isNotBlank() } ?: "{}"
+                        val message = try { JSONObject(text).optString("error", "HTTP ${response.code}") } catch (e: Exception) { "HTTP ${response.code}" }
+                        Result.failure(Exception(message))
+                    }
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
     private fun execute(request: Request): Result<JSONObject> =
         client.newCall(request).execute().use { response ->
             val text = response.body?.string()?.takeIf { it.isNotBlank() } ?: "{}"

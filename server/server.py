@@ -10,6 +10,8 @@ Run:  python server.py
 Requires: pip install -r requirements.txt
 """
 import ctypes
+import hmac
+import io
 import json
 import os
 import secrets
@@ -18,10 +20,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections import defaultdict, deque
 from typing import Callable
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_file
 
 if sys.platform != "win32":
     print("Warning: this server simulates Windows input and will not "
@@ -40,6 +43,7 @@ app = Flask(__name__)
 
 TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".token")
 LAUNCH_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launch_targets.json")
+SECURITY_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "security.log")
 
 
 def load_token() -> str:
@@ -295,6 +299,30 @@ def focus_window():
 
 
 # ---------------------------------------------------------------------------
+# PC screen capture — strictly on-demand: nothing is captured, cached, or
+# written to disk on the PC unless this endpoint is hit, and each call
+# produces exactly one frame, never a stream. Deliberately no polling/live
+# mode on either side, so the feature can't be left running unattended and
+# silently transmit the screen; see README Security for the reasoning.
+# ---------------------------------------------------------------------------
+
+@app.route("/screen", methods=["GET"])
+def get_screen():
+    max_width = min(int(request.args.get("max_width", 1280)), 2560)
+    quality = min(max(int(request.args.get("quality", 70)), 10), 95)
+
+    image = pyautogui.screenshot()
+    if image.width > max_width:
+        ratio = max_width / image.width
+        image = image.resize((max_width, round(image.height * ratio)))
+
+    buffer = io.BytesIO()
+    image.convert("RGB").save(buffer, format="JPEG", quality=quality)
+    buffer.seek(0)
+    return send_file(buffer, mimetype="image/jpeg")
+
+
+# ---------------------------------------------------------------------------
 # App / folder launching — targets are configured locally in
 # launch_targets.json (gitignored; see launch_targets.example.json), since
 # install paths are specific to this machine.
@@ -412,13 +440,60 @@ def type_endpoint():
 
 
 # ---------------------------------------------------------------------------
+# Auth: constant-time token comparison (a plain `!=` leaks timing
+# information about how many leading bytes matched) plus a per-IP lockout
+# after repeated failures, so a stolen/guessed-at token can't be brute
+# forced by hammering the endpoint, and every failed attempt is logged
+# locally for the user to notice if someone's been probing.
+# ---------------------------------------------------------------------------
+
+FAILED_ATTEMPT_LIMIT = 5
+FAILED_ATTEMPT_WINDOW_SECONDS = 60
+LOCKOUT_SECONDS = 300
+
+_failed_attempts: dict[str, deque] = defaultdict(deque)
+_locked_until: dict[str, float] = {}
+
+
+def _log_security_event(message: str) -> None:
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
+    try:
+        with open(SECURITY_LOG_FILE, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def _is_locked_out(ip: str) -> bool:
+    until = _locked_until.get(ip)
+    return until is not None and time.time() < until
+
+
+def _record_failure(ip: str, path: str) -> None:
+    now = time.time()
+    attempts = _failed_attempts[ip]
+    attempts.append(now)
+    while attempts and now - attempts[0] > FAILED_ATTEMPT_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= FAILED_ATTEMPT_LIMIT:
+        _locked_until[ip] = now + LOCKOUT_SECONDS
+        _log_security_event(f"LOCKOUT ip={ip} after {len(attempts)} failed attempts, path={path}")
+    else:
+        _log_security_event(f"UNAUTHORIZED ip={ip} path={path} ({len(attempts)}/{FAILED_ATTEMPT_LIMIT})")
+
 
 @app.before_request
 def check_auth():
     if request.path == "/ping":
         return None
-    if request.headers.get("X-Auth-Token") != TOKEN:
+    ip = request.remote_addr or "unknown"
+    if _is_locked_out(ip):
+        return jsonify(error="too many failed attempts, temporarily locked out"), 429
+    token = request.headers.get("X-Auth-Token", "")
+    if not hmac.compare_digest(token, TOKEN):
+        _record_failure(ip, request.path)
         return jsonify(error="unauthorized"), 401
+    _failed_attempts.pop(ip, None)
 
 
 @app.route("/ping", methods=["GET"])

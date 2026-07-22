@@ -9,10 +9,12 @@ endpoints the PC actually supports - that is entirely the PC agent's concern.
 Run:  python relay.py
 Requires: pip install -r requirements.txt
 """
+import hmac
 import os
 import secrets
 import threading
 import time
+from collections import defaultdict, deque
 
 import requests
 from flask import Flask, jsonify, request
@@ -20,6 +22,7 @@ from flask import Flask, jsonify, request
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PC_TOKEN_FILE = os.path.join(APP_DIR, ".pc_token")
 PHONE_TOKEN_FILE = os.path.join(APP_DIR, ".phone_token")
+SECURITY_LOG_FILE = os.path.join(APP_DIR, "security.log")
 STALE_AFTER = 120  # seconds since last PC heartbeat before we consider it offline
 
 
@@ -45,6 +48,60 @@ state = {"ip": None, "last_seen": 0.0}
 app = Flask(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Auth hardening: constant-time comparison, per-IP lockout after repeated
+# failures, and a local security log. Applies to both the PC's /register
+# calls and the phone's forwarded commands, since either token could be
+# guessed at or brute-forced independently.
+# ---------------------------------------------------------------------------
+
+FAILED_ATTEMPT_LIMIT = 5
+FAILED_ATTEMPT_WINDOW_SECONDS = 60
+LOCKOUT_SECONDS = 300
+
+_failed_attempts: dict[str, deque] = defaultdict(deque)
+_locked_until: dict[str, float] = {}
+
+
+def _log_security_event(message: str) -> None:
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
+    try:
+        with open(SECURITY_LOG_FILE, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def _is_locked_out(ip: str) -> bool:
+    until = _locked_until.get(ip)
+    return until is not None and time.time() < until
+
+
+def _record_failure(ip: str, path: str) -> None:
+    now = time.time()
+    attempts = _failed_attempts[ip]
+    attempts.append(now)
+    while attempts and now - attempts[0] > FAILED_ATTEMPT_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= FAILED_ATTEMPT_LIMIT:
+        _locked_until[ip] = now + LOCKOUT_SECONDS
+        _log_security_event(f"LOCKOUT ip={ip} after {len(attempts)} failed attempts, path={path}")
+    else:
+        _log_security_event(f"UNAUTHORIZED ip={ip} path={path} ({len(attempts)}/{FAILED_ATTEMPT_LIMIT})")
+
+
+def _check_token(expected: str) -> bool:
+    ip = request.remote_addr or "unknown"
+    if _is_locked_out(ip):
+        return False
+    token = request.headers.get("X-Auth-Token", "")
+    if not hmac.compare_digest(token, expected):
+        _record_failure(ip, request.path)
+        return False
+    _failed_attempts.pop(ip, None)
+    return True
+
+
 @app.route("/ping", methods=["GET"])
 def ping():
     return jsonify(status="ok")
@@ -52,31 +109,37 @@ def ping():
 
 @app.route("/register", methods=["POST"])
 def register():
-    if request.headers.get("X-Auth-Token") != PC_TOKEN:
+    ip = request.remote_addr or "unknown"
+    if _is_locked_out(ip):
+        return jsonify(error="too many failed attempts, temporarily locked out"), 429
+    if not _check_token(PC_TOKEN):
         return jsonify(error="unauthorized"), 401
     data = request.get_json(silent=True) or {}
-    ip = data.get("ip")
-    if not ip:
+    reported_ip = data.get("ip")
+    if not reported_ip:
         return jsonify(error="missing ip"), 400
     with state_lock:
-        state["ip"] = ip
+        state["ip"] = reported_ip
         state["last_seen"] = time.time()
     return jsonify(status="ok")
 
 
 @app.route("/<path:subpath>", methods=["GET", "POST"])
 def forward(subpath):
-    if request.headers.get("X-Auth-Token") != PHONE_TOKEN:
+    ip = request.remote_addr or "unknown"
+    if _is_locked_out(ip):
+        return jsonify(error="too many failed attempts, temporarily locked out"), 429
+    if not _check_token(PHONE_TOKEN):
         return jsonify(error="unauthorized"), 401
     with state_lock:
-        ip = state["ip"]
+        pc_ip = state["ip"]
         last_seen = state["last_seen"]
-    if not ip or (time.time() - last_seen) > STALE_AFTER:
+    if not pc_ip or (time.time() - last_seen) > STALE_AFTER:
         return jsonify(error="pc not reachable"), 503
     try:
         resp = requests.request(
             request.method,
-            f"http://{ip}:5757/{subpath}",
+            f"http://{pc_ip}:5757/{subpath}",
             params=request.args,
             data=request.get_data(),
             headers={

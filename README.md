@@ -3,11 +3,12 @@
 PCRemote is a remote control system for a Windows PC, operated from an Android
 device over the internet. It simulates keyboard input, mouse input, and
 system actions on the PC — media transport, absolute volume, browser
-navigation, window switching, application launching, clipboard access, and
-system power state — in response to authenticated HTTP requests originating
-from a phone application. The system is composed of three independently
-deployed components: an agent running on the target PC, a relay service
-running on an always-on Raspberry Pi, and an Android client application.
+navigation, window switching, application launching, clipboard access,
+system power state, and on-demand screen capture — in response to
+authenticated HTTP requests originating from a phone application. The system
+is composed of three independently deployed components: an agent running on
+the target PC, a relay service running on an always-on Raspberry Pi, and an
+Android client application.
 
 ## Motivation and design constraints
 
@@ -217,6 +218,7 @@ table above; the relay forwards them exactly like any other request.
 | `/launch` | GET | — | `{"targets": ["spotify", "steam", ...]}`, names configured in `launch_targets.json` |
 | `/launch/<name>` | POST | — | Launch that configured application or folder |
 | `/type` | POST | `{"text": "..."}` | Type the given text via Unicode `SendInput`; a literal `\n` presses Enter |
+| `/screen` | GET | query: `max_width`, `quality` | One JPEG frame of the current screen — on demand only, see Security |
 
 ## Setup
 
@@ -258,6 +260,13 @@ To make application/folder launching (`/launch/<name>`) available, copy
 `server/launch_targets.example.json` to `server/launch_targets.json`
 (gitignored, since install paths are specific to this machine) and fill in
 real paths. Without this file, `/launch` simply reports no targets.
+
+Recommended: from an elevated (Administrator) PowerShell window, run
+`server/harden_firewall.ps1` once. It restricts the server's inbound port to
+your home network only — see the script's own header comment and the
+Security section below for why this matters and what it changes. Like the
+Task Scheduler registration, this must run from a native elevated terminal,
+not through the WSL-to-Windows bridge.
 
 ### Raspberry Pi relay
 
@@ -302,10 +311,36 @@ described under Security.
 ## Security
 
 Both the PC agent and the relay authenticate every request other than
-`/ping` against a bearer token supplied in the `X-Auth-Token` header, using a
-constant-value string comparison rather than any weaker check. Tokens are
-generated with `secrets.token_urlsafe`, a cryptographically secure random
-generator, and are not derived from any guessable value.
+`/ping` against a bearer token supplied in the `X-Auth-Token` header, compared
+with `hmac.compare_digest` rather than `==`/`!=` — a plain string comparison
+short-circuits on the first mismatched byte, which leaks how many leading
+bytes were correct through response timing; `compare_digest` takes constant
+time regardless. Tokens are generated with `secrets.token_urlsafe`, a
+cryptographically secure random generator, and are not derived from any
+guessable value.
+
+Both servers also track failed-auth attempts per source IP: five failures
+within 60 seconds locks that IP out for 5 minutes, during which even the
+correct token is rejected — this exists specifically so that possession of
+network access to the port isn't enough to brute-force the token by
+hammering the endpoint, astronomically impractical as that already is given
+the token's entropy. Every failed attempt and every lockout is appended to a
+local `security.log` (gitignored, one per deployment) with a timestamp, the
+source IP, and the path attempted — never the token itself — so unusual
+activity is at least visible after the fact.
+
+The PC agent's inbound port (5757) is further restricted at the Windows
+Firewall level to the Private network profile and to the home LAN subnet
+(`192.168.1.0/24`) specifically, rather than relying on the token alone. The
+auto-created firewall rules for the Python interpreter itself defaulted to
+allowing *both* Private and Public network profiles, which would have meant
+this port was reachable by anyone else on any public/untrusted Wi-Fi network
+this specific laptop ever joined; that default was tightened for the same
+reason. The relay's port (5758) is not similarly IP-restricted, since it
+legitimately needs to accept the PC agent's heartbeat from the LAN and the
+phone's commands from anywhere on the tailnet — Tailscale's own
+membership-gated overlay network is the access boundary there, not a
+firewall rule.
 
 Neither token is ever committed to source control. Both are written to files
 excluded via `.gitignore` (`server/.token`, `relay/.pc_token`,
@@ -322,15 +357,35 @@ a fresh install and must be entered once by hand.
 The system has no mechanism for command-level authorization beyond
 possession of a valid token: any request bearing the phone token can invoke
 any command, including `sleep`, `lock`, arbitrary mouse and keyboard input
-via `/mouse/*` and `/type`, reading and overwriting the PC's clipboard, and
-launching any application listed in `launch_targets.json`. This set of
-capabilities amounts to full remote control of the desktop session, which is
-a materially larger consequence of token leakage than the original
-media-keys-only design. It remains an accepted risk under the same
-reasoning as before — the threat model is a single trusted user operating
-their own hardware, not a multi-user or public-facing service — but it is
-worth being explicit that "the phone token leaks" and "an attacker has your
-keyboard and mouse" are now the same event.
+via `/mouse/*` and `/type`, reading and overwriting the PC's clipboard,
+capturing the screen via `/screen`, and launching any application listed in
+`launch_targets.json`. This set of capabilities amounts to full remote
+control of the desktop session, which is a materially larger consequence of
+token leakage than the original media-keys-only design. It remains an
+accepted risk under the same reasoning as before — the threat model is a
+single trusted user operating their own hardware, not a multi-user or
+public-facing service — but it is worth being explicit that "the phone token
+leaks" and "an attacker has your keyboard, mouse, and screen" are now the
+same event.
+
+`/screen` specifically was designed to minimize how much a single request
+can expose: it is on-demand only — nothing is captured, buffered, or written
+to disk on the PC unless this exact endpoint is hit, and each call produces
+exactly one frame encoded directly to an in-memory JPEG and returned,
+never a stream and never anything persisted on either end. There is no
+polling or "live" mode in either the PC agent or the Android client, so the
+feature cannot be left running unattended and silently transmitting the
+screen over time; a caller only ever gets whatever the screen looked like at
+the moment of that one request. The Android client displays the returned
+image in memory for that session only and does not save it to the phone's
+gallery or any other persistent storage — this was a deliberate choice made
+after an unrelated incident during development where a screenshot taken for
+debugging purposes (via a one-off script, not through this endpoint)
+incidentally captured and exposed credentials that happened to be visible
+elsewhere on the screen at the time. `/screen` accepts `max_width` (capped
+at the PC's native resolution) and `quality` (10-95) query parameters to
+trade image detail for the size of data transferred, which matters over a
+relayed Tailscale connection from outside the home network.
 
 The relay and PC agent both run Flask's built-in development server. This is
 explicitly documented upstream as unsuitable for production internet-facing

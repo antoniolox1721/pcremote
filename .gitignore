@@ -6,6 +6,10 @@ relay/.phone_token
 # Machine-specific config (real install paths for this PC)
 server/launch_targets.json
 
+# Local runtime logs
+server/security.log
+relay/security.log
+
 # Python
 __pycache__/
 *.pyc

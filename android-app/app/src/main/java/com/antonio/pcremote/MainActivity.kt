@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.automirrored.filled.ScreenShare
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SkipNext
@@ -121,6 +122,7 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
     var browserExpanded by remember { mutableStateOf(false) }
     var systemExpanded by remember { mutableStateOf(false) }
     var entertainmentExpanded by remember { mutableStateOf(false) }
+    var screenExpanded by remember { mutableStateOf(false) }
     var touchpadExpanded by remember { mutableStateOf(false) }
     var clipboardExpanded by remember { mutableStateOf(false) }
     var windowsExpanded by remember { mutableStateOf(false) }
@@ -278,6 +280,15 @@ fun PCRemoteScreen(settingsStore: SettingsStore, remoteClient: RemoteClient) {
                         Tile(Icons.Filled.EmojiEmotions, "Emoji") { send("emojipicker", "Emoji picker") },
                     ),
                 )
+            }
+
+            ExpandableCard(
+                title = "PC screen",
+                icon = Icons.AutoMirrored.Filled.ScreenShare,
+                expanded = screenExpanded,
+                onToggle = { screenExpanded = !screenExpanded },
+            ) {
+                ScreenSection(remoteClient, ::currentSettings, scope, ::setStatus)
             }
 
             ExpandableCard(
